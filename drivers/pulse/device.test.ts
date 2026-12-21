@@ -5,6 +5,13 @@ jest.mock('../../lib/newrelic-transaction', () => ({
   getUserAgent: () => 'test-agent',
 }));
 
+const mockHttpJson = jest.fn();
+
+jest.mock('http.min', () => ({
+  __esModule: true,
+  default: { json: (...args: unknown[]) => mockHttpJson(...args) },
+}));
+
 const mockGetHomeFeatures = jest.fn();
 const mockSubscribeToLive = jest.fn();
 
@@ -131,6 +138,58 @@ describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
     await jest.advanceTimersByTimeAsync(15 * 60 * 1000);
     expect(mockGetHomeFeatures.mock.calls.length).toBeGreaterThan(
       callsAfterRecovery,
+    );
+  });
+});
+
+describe('PulseDevice cost', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    mockSubscribeToLive.mockReturnValue(fakeSubscription());
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+  });
+
+  afterEach(() => {
+    jest.clearAllMocks();
+    jest.useRealTimers();
+  });
+
+  test('a reading without cost sets no cost and makes no price request', async () => {
+    const device = new PulseDevice() as FakeDevice & {
+      onInit(): Promise<void>;
+      subscribeCallback(result: unknown): Promise<void>;
+    };
+    await device.onInit();
+
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 100, accumulatedConsumption: 1.5 } },
+    });
+
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'measure_power',
+      100,
+    );
+    expect(device.setCapabilityValue).not.toHaveBeenCalledWith(
+      'accumulatedCost',
+      expect.anything(),
+    );
+    expect(mockHttpJson).not.toHaveBeenCalled();
+  });
+
+  test('a reading with cost sets it', async () => {
+    const device = new PulseDevice() as FakeDevice & {
+      onInit(): Promise<void>;
+      subscribeCallback(result: unknown): Promise<void>;
+    };
+    await device.onInit();
+
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 100, accumulatedCost: 12.345 } },
+    });
+
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'accumulatedCost',
+      12.35,
     );
   });
 });
