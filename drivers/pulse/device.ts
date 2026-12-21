@@ -170,6 +170,12 @@ class PulseDevice extends Device {
         this.#resetResubscribeDebounce(this.#resubscribeMaxWaitMilliseconds);
         this.#resubscribeDebounce();
       }
+
+      // An earlier check may have marked the device unavailable because real
+      // time consumption was off; nothing else marks it available again.
+      await this.setAvailable().catch((e: unknown) =>
+        this.log('Error marking device available', e),
+      );
     } catch (e) {
       this.log('Error fetching home features', e);
       return;
@@ -228,20 +234,25 @@ class PulseDevice extends Device {
 
     this.#prevUpdate = moment();
 
+    // Without a power value, and with no production seen yet, this is NaN
     const measurePower =
       power || -powerProduction! || -this.#prevPowerProduction!;
-    this.log(`Set 'measure_power' capability to`, measurePower);
-    this.setCapabilityValue('measure_power', measurePower)
-      .catch(console.error)
-      .finally(() => {
-        if (measurePower !== this.#prevPower) {
-          this.#prevPower = measurePower;
-          this.log(`Trigger power changed`, measurePower);
-          this.#powerChangedTrigger
-            .trigger(this, { power: measurePower })
-            .catch(console.error);
-        }
-      });
+    if (Number.isFinite(measurePower)) {
+      this.log(`Set 'measure_power' capability to`, measurePower);
+      this.setCapabilityValue('measure_power', measurePower)
+        .catch(console.error)
+        .finally(() => {
+          if (measurePower !== this.#prevPower) {
+            this.#prevPower = measurePower;
+            this.log(`Trigger power changed`, measurePower);
+            this.#powerChangedTrigger
+              .trigger(this, { power: measurePower })
+              .catch(console.error);
+          }
+        });
+    } else {
+      this.log(`Skip 'measure_power': no power value in the reading`);
+    }
 
     const currentL1 = result.data?.liveMeasurement?.currentL1;
     const currentL2 = result.data?.liveMeasurement?.currentL2;
