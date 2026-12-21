@@ -63,12 +63,18 @@ function homeResponse(realTimeConsumptionEnabled: boolean | null) {
 }
 
 describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
+  // Math.random spreads each wait, so these specs fix it at 0, which adds
+  // nothing
+  let randomSpy: jest.SpyInstance;
+
   beforeEach(() => {
     jest.useFakeTimers();
+    randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0);
     mockSubscribeToLive.mockReturnValue(fakeSubscription());
   });
 
   afterEach(() => {
+    randomSpy.mockRestore();
     jest.clearAllMocks();
     jest.useRealTimers();
   });

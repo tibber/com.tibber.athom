@@ -2,6 +2,7 @@ import {
   LIVE_CHECK_GIVE_UP_MS,
   isHomeAccessError,
   nextLiveCheckDelayMs,
+  spreadLiveCheckDelayMs,
 } from './live-check-backoff';
 
 const HOUR = 60 * 60 * 1000;
@@ -17,6 +18,35 @@ describe('nextLiveCheckDelayMs', () => {
 
   test('gives up 30 days after the first failure', () => {
     expect(LIVE_CHECK_GIVE_UP_MS).toBe(30 * 24 * HOUR);
+  });
+});
+
+describe('spreadLiveCheckDelayMs', () => {
+  test('adds nothing when the random number is 0', () => {
+    expect(spreadLiveCheckDelayMs(HOUR, () => 0)).toBe(HOUR);
+  });
+
+  test('adds a share of up to 10% of the wait', () => {
+    expect(spreadLiveCheckDelayMs(HOUR, () => 0.5)).toBe(HOUR * 1.05);
+    expect(spreadLiveCheckDelayMs(10 * HOUR, () => 0.25)).toBe(
+      10 * HOUR * 1.025,
+    );
+  });
+
+  test('adds less than 10% at the top of the range', () => {
+    const delay = spreadLiveCheckDelayMs(HOUR, () => 0.9999999);
+
+    expect(delay).toBeGreaterThan(HOUR * 1.099);
+    expect(delay).toBeLessThan(HOUR * 1.1);
+  });
+
+  test('uses Math.random when no random function is given', () => {
+    const spy = jest.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      expect(spreadLiveCheckDelayMs(HOUR)).toBe(HOUR * 1.05);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

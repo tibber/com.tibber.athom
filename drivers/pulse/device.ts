@@ -9,6 +9,7 @@ import {
   LIVE_CHECK_GIVE_UP_MS,
   isHomeAccessError,
   nextLiveCheckDelayMs,
+  spreadLiveCheckDelayMs,
 } from '../../lib/live-check-backoff';
 
 class PulseDevice extends Device {
@@ -108,7 +109,9 @@ class PulseDevice extends Device {
 
   // Real time consumption off, home not found and a refused token share one
   // schedule: check again after 1, 2, 4, 8 and 16 hours, then every 24 hours,
-  // and stop 30 days after the first failure. A check that works clears it.
+  // and stop 30 days after the first failure. Each wait gets up to 10% added
+  // at random, so devices do not all check at once. A check that works clears
+  // it.
   #backOff(cause: string) {
     if (this.#destroyed) return;
 
@@ -124,10 +127,14 @@ class PulseDevice extends Device {
       return;
     }
 
-    const delayMs = nextLiveCheckDelayMs(this.#checksScheduled);
+    const delayMs = spreadLiveCheckDelayMs(
+      nextLiveCheckDelayMs(this.#checksScheduled),
+    );
     this.#checksScheduled += 1;
     this.log(
-      `${cause}. Will check again in ${delayMs / (60 * 60 * 1000)} hours.`,
+      `${cause}. Will check again in ${(delayMs / (60 * 60 * 1000)).toFixed(
+        2,
+      )} hours.`,
     );
     this.#resetResubscribeDebounce(delayMs);
     this.#resubscribeDebounce();

@@ -94,12 +94,18 @@ function homeResponse(realTimeConsumptionEnabled: boolean | null) {
   };
 }
 
+// Math.random is what spreads each wait, so the specs that count hours fix it
+// at 0, which adds nothing
+let randomSpy: jest.SpyInstance;
+
 beforeEach(() => {
   jest.useFakeTimers();
+  randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0);
   mockSubscribeToLive.mockReturnValue(fakeSubscription());
 });
 
 afterEach(() => {
+  randomSpy.mockRestore();
   jest.clearAllMocks();
   jest.useRealTimers();
 });
@@ -344,6 +350,74 @@ describe('WattyDevice availability', () => {
 
     expect(device.setAvailable).toHaveBeenCalledTimes(1);
     expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WattyDevice retry spread', () => {
+  // Replaces getHomeFeatures with a refusal and returns the waits, in
+  // milliseconds, between the calls
+  function recordWaits() {
+    const times: number[] = [];
+    mockGetHomeFeatures.mockImplementation(async (d) => {
+      times.push(Date.now());
+      await d.setUnavailable('Invalid access token. Please re-add device.');
+      throw accessError('UNAUTHENTICATED');
+    });
+    return () => times.slice(1).map((t, i) => t - times[i]);
+  }
+
+  test('adds a random share of up to 10% to each wait', async () => {
+    randomSpy.mockReturnValue(0.5);
+    const waits = recordWaits();
+
+    const device = new WattyDeviceClass();
+    await device.onInit();
+    await jest.advanceTimersByTimeAsync(5 * DAY);
+
+    // 1, 2, 4, 8 and 16 hours, then 24 hours, each 5% longer
+    const hours = waits()
+      .slice(0, 7)
+      .map((ms) => ms / HOUR);
+    [1, 2, 4, 8, 16, 24, 24].forEach((h, i) =>
+      expect(hours[i]).toBeCloseTo(h * 1.05, 6),
+    );
+  });
+
+  test('never makes a wait more than 10% longer', async () => {
+    randomSpy.mockReturnValue(0.999999);
+    const waits = recordWaits();
+
+    const device = new WattyDeviceClass();
+    await device.onInit();
+    await jest.advanceTimersByTimeAsync(5 * DAY);
+
+    waits()
+      .slice(0, 7)
+      .forEach((ms, i) => {
+        const base = [1, 2, 4, 8, 16, 24, 24][i] * HOUR;
+        expect(ms).toBeGreaterThan(base * 1.099);
+        expect(ms).toBeLessThanOrEqual(base * 1.1);
+      });
+  });
+
+  test('gives each check its own extra', async () => {
+    // The first call is the device's own start-up jitter
+    randomSpy
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(0.1)
+      .mockReturnValueOnce(0.9)
+      .mockReturnValue(0);
+    const waits = recordWaits();
+
+    const device = new WattyDeviceClass();
+    await device.onInit();
+    await jest.advanceTimersByTimeAsync(HOUR * 8);
+
+    const hours = waits()
+      .slice(0, 2)
+      .map((ms) => ms / HOUR);
+    expect(hours[0]).toBeCloseTo(1.01, 6);
+    expect(hours[1]).toBeCloseTo(2 * 1.09, 6);
   });
 });
 

@@ -21,6 +21,19 @@ export const LIVE_CHECK_GIVE_UP_MS = 30 * 24 * HOUR_MS;
 export const nextLiveCheckDelayMs = (checksScheduled: number): number =>
   (FIRST_CHECK_HOURS[checksScheduled] ?? LATER_CHECK_HOURS) * HOUR_MS;
 
+// The most a wait grows by, as a share of the wait
+const SPREAD = 0.1;
+
+/**
+ * The wait with a random extra of up to 10% of it, so that devices that began
+ * failing together do not check together. `random` returns a number from 0
+ * up to, not including, 1.
+ */
+export const spreadLiveCheckDelayMs = (
+  delayMs: number,
+  random: () => number = Math.random,
+): number => delayMs + Math.floor(random() * SPREAD * delayMs);
+
 /**
  * True for the errors where Tibber says this home cannot be used: the home is
  * not found, or the access token is refused.
