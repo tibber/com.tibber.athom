@@ -161,6 +161,9 @@ class PulseDevice extends Device {
       return;
     }
 
+    // The device may have been deleted while it was being marked available
+    if (this.#destroyed) return;
+
     this.log('Subscribing to live data for homeId', this.#deviceId);
 
     this.#wsSubscription = this.#api
@@ -214,9 +217,13 @@ class PulseDevice extends Device {
 
     this.#prevUpdate = moment();
 
-    // Without a power value, and with no production seen yet, this is NaN
+    // A power of 0 with no production seen yet is 0 W. Without a power value
+    // this is NaN, and the update is skipped.
     const measurePower =
-      power || -powerProduction! || -this.#prevPowerProduction!;
+      power ||
+      -powerProduction! ||
+      -this.#prevPowerProduction! ||
+      (Number.isFinite(power) ? 0 : NaN);
     if (Number.isFinite(measurePower)) {
       this.log(`Set 'measure_power' capability to`, measurePower);
       this.setCapabilityValue('measure_power', measurePower)

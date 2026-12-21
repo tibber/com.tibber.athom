@@ -163,6 +163,27 @@ describe('PulseDevice when deleted', () => {
     expect(device.setAvailable).not.toHaveBeenCalled();
   });
 
+  test('does not subscribe when deleted while it is being marked available', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+    let markAvailable!: () => void;
+
+    const device = new PulseDeviceClass();
+    device.setAvailable.mockReturnValue(
+      new Promise<void>((resolve) => {
+        markAvailable = resolve;
+      }),
+    );
+    const started = device.onInit();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(device.setAvailable).toHaveBeenCalledTimes(1);
+
+    device.onDeleted();
+    markAvailable();
+    await started;
+
+    expect(mockSubscribeToLive).not.toHaveBeenCalled();
+  });
+
   test('does not subscribe when deleted while a check is in flight', async () => {
     let answer!: (response: unknown) => void;
     mockGetHomeFeatures.mockReturnValue(
@@ -223,12 +244,27 @@ describe('PulseDevice power from a live reading', () => {
     );
   });
 
-  test('0 W with no production seen yet sets no power', async () => {
+  test('0 W with no production seen yet sets 0 W', async () => {
     await device.subscribeCallback({
       data: { liveMeasurement: { power: 0, powerProduction: null } },
     });
 
-    expect(measurePowerCalls(device)).toEqual([]);
+    expect(measurePowerCalls(device)).toEqual([['measure_power', 0]]);
+  });
+
+  test('0 W replaces an earlier higher reading', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 2000 } },
+    });
+    await jest.advanceTimersByTimeAsync(31 * 1000);
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0 } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([
+      ['measure_power', 2000],
+      ['measure_power', 0],
+    ]);
   });
 
   test('production is reported as negative power', async () => {
