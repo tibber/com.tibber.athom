@@ -99,12 +99,12 @@ describe('PulseDevice availability', () => {
     expect(device.setAvailable).toHaveBeenCalledTimes(1);
   });
 
-  test('is marked available when real time is back after more than 24 hours', async () => {
+  test('is marked available when real time is back after 20 hours', async () => {
     mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
 
     const device = new PulseDeviceClass();
     await device.onInit();
-    await jest.advanceTimersByTimeAsync(30 * HOUR);
+    await jest.advanceTimersByTimeAsync(20 * HOUR);
     expect(device.setAvailable).not.toHaveBeenCalled();
 
     mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
@@ -112,6 +112,20 @@ describe('PulseDevice availability', () => {
 
     expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
     expect(device.setAvailable).toHaveBeenCalledTimes(1);
+  });
+
+  test('stays unavailable when real time is back only after the 24 hours', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+
+    const device = new PulseDeviceClass();
+    await device.onInit();
+    await jest.advanceTimersByTimeAsync(30 * HOUR);
+
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+    await jest.advanceTimersByTimeAsync(5 * HOUR);
+
+    expect(mockSubscribeToLive).not.toHaveBeenCalled();
+    expect(device.setAvailable).not.toHaveBeenCalled();
   });
 
   test('is marked available at start when real time is on', async () => {

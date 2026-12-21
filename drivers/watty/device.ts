@@ -21,7 +21,7 @@ class WattyDevice extends Device {
   #wsSubscription!: Subscription;
   #resubscribeDebounce!: _.DebouncedFunc<() => void>;
   #resubscribeMaxWaitMilliseconds!: number;
-  #realtimeDisabled = false;
+  #realtimeDisabledSince: moment.Moment | null = null;
   #destroyed = false;
   #powerChangedTrigger!: FlowCardTriggerDevice;
   #consumptionChangedTrigger!: FlowCardTriggerDevice;
@@ -125,28 +125,39 @@ class WattyDevice extends Device {
       websocketSubscriptionUrl = viewer.websocketSubscriptionUrl;
 
       if (viewer?.home?.features?.realTimeConsumptionEnabled === false) {
-        if (!this.#realtimeDisabled) {
-          this.#realtimeDisabled = true;
+        if (this.#realtimeDisabledSince === null) {
+          this.#realtimeDisabledSince = moment();
           this.log(
             `Home with id ${
               this.#deviceId
-            } does not have real time consumption enabled. Set device unavailable and check again every hour`,
+            } does not have real time consumption enabled. Set device unavailable and check again every hour for 24 hours before giving up.`,
           );
           this.#resetResubscribeDebounce(60 * 60 * 1000);
         }
 
+        const disabledHours = moment().diff(
+          this.#realtimeDisabledSince,
+          'hours',
+        );
         await this.setUnavailable(
           'Real time consumption is not enabled for this home.',
         );
 
-        // Keep checking, so the device becomes available again once real
-        // time consumption is back
-        this.#resubscribeDebounce();
+        if (disabledHours >= 24) {
+          this.log(
+            `Real time consumption has been disabled for ${disabledHours} hours. Stopping retries.`,
+          );
+          this.#resubscribeDebounce.cancel();
+        } else {
+          // Keep checking for 24 hours, so the device becomes available
+          // again if real time consumption comes back
+          this.#resubscribeDebounce();
+        }
         return;
       }
 
-      if (this.#realtimeDisabled) {
-        this.#realtimeDisabled = false;
+      if (this.#realtimeDisabledSince !== null) {
+        this.#realtimeDisabledSince = null;
         this.#resetResubscribeDebounce(this.#resubscribeMaxWaitMilliseconds);
         this.#resubscribeDebounce();
       }
