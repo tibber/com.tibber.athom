@@ -21,6 +21,7 @@ class WattyDevice extends Device {
   #wsSubscription!: Subscription;
   #resubscribeDebounce!: _.DebouncedFunc<() => void>;
   #resubscribeMaxWaitMilliseconds!: number;
+  #realtimeDisabledSince: moment.Moment | null = null;
   #powerChangedTrigger!: FlowCardTriggerDevice;
   #consumptionChangedTrigger!: FlowCardTriggerDevice;
   #costChangedTrigger!: FlowCardTriggerDevice;
@@ -72,11 +73,16 @@ class WattyDevice extends Device {
       (jitterSeconds + delaySeconds) * 1000;
 
     // Resubscribe if no data for delay + jitter
+    this.#resetResubscribeDebounce(this.#resubscribeMaxWaitMilliseconds);
+    await this.#subscribeToLive();
+  }
+
+  #resetResubscribeDebounce(waitMs: number) {
+    this.#resubscribeDebounce?.cancel();
     this.#resubscribeDebounce = _.debounce(
       this.#subscribeToLive.bind(this),
-      this.#resubscribeMaxWaitMilliseconds,
+      waitMs,
     );
-    await this.#subscribeToLive();
   }
 
   async onSettings({
@@ -115,16 +121,30 @@ class WattyDevice extends Device {
       websocketSubscriptionUrl = viewer.websocketSubscriptionUrl;
 
       if (viewer?.home?.features?.realTimeConsumptionEnabled === false) {
-        this.log(
-          `Home with id ${
-            this.#deviceId
-          } does not have real time consumption enabled. Set device unavailable`,
-        );
-        this.#resubscribeDebounce.cancel();
+        if (this.#realtimeDisabledSince === null) {
+          this.#realtimeDisabledSince = moment();
+          this.log(
+            `Home with id ${
+              this.#deviceId
+            } does not have real time consumption enabled. Set device unavailable and check again every hour`,
+          );
+          this.#resetResubscribeDebounce(60 * 60 * 1000);
+        }
+
         await this.setUnavailable(
           'Tibber home with specified id not found. Please re-add device.',
         );
+
+        // Keep checking, so the device becomes available again once real
+        // time consumption is back
+        this.#resubscribeDebounce();
         return;
+      }
+
+      if (this.#realtimeDisabledSince !== null) {
+        this.#realtimeDisabledSince = null;
+        this.#resetResubscribeDebounce(this.#resubscribeMaxWaitMilliseconds);
+        this.#resubscribeDebounce();
       }
 
       // An earlier check may have marked the device unavailable because real

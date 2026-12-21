@@ -62,6 +62,8 @@ type WattyDevice = FakeDevice & {
 };
 const WattyDeviceClass: new () => WattyDevice = WattyDeviceModule;
 
+const HOUR = 60 * 60 * 1000;
+
 const fakeSubscription = () => ({
   subscribe: jest.fn().mockReturnValue({ unsubscribe: jest.fn() }),
 });
@@ -98,11 +100,55 @@ describe('WattyDevice availability', () => {
     expect(device.setAvailable).not.toHaveBeenCalled();
     expect(mockSubscribeToLive).not.toHaveBeenCalled();
 
-    // The device runs the check again when it is started again
-    await device.onInit();
+    await jest.advanceTimersByTimeAsync(HOUR + 100);
 
     expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
     expect(device.setAvailable).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps checking every hour while real time is off, with no cap', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+
+    const device = new WattyDeviceClass();
+    await device.onInit();
+    const callsAtStart = mockGetHomeFeatures.mock.calls.length;
+
+    await jest.advanceTimersByTimeAsync(30 * HOUR + 1000);
+
+    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAtStart + 30);
+    expect(device.setAvailable).not.toHaveBeenCalled();
+  });
+
+  test('is marked available when real time is back after more than 24 hours', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+
+    const device = new WattyDeviceClass();
+    await device.onInit();
+    await jest.advanceTimersByTimeAsync(30 * HOUR);
+    expect(device.setAvailable).not.toHaveBeenCalled();
+
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+    await jest.advanceTimersByTimeAsync(HOUR + 1000);
+
+    expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
+    expect(device.setAvailable).toHaveBeenCalledTimes(1);
+  });
+
+  test('goes back to the short watchdog interval once real time is back', async () => {
+    mockGetHomeFeatures
+      .mockResolvedValueOnce(homeResponse(false))
+      .mockResolvedValue(homeResponse(true));
+
+    const device = new WattyDeviceClass();
+    await device.onInit();
+    await jest.advanceTimersByTimeAsync(HOUR + 100);
+    const callsAfterRecovery = mockGetHomeFeatures.mock.calls.length;
+
+    await jest.advanceTimersByTimeAsync(15 * 60 * 1000);
+
+    expect(mockGetHomeFeatures.mock.calls.length).toBeGreaterThan(
+      callsAfterRecovery,
+    );
   });
 
   test('is marked available at start when real time is on', async () => {
@@ -120,7 +166,7 @@ describe('WattyDevice availability', () => {
 
     const device = new WattyDeviceClass();
     await device.onInit();
-    await device.onInit();
+    await jest.advanceTimersByTimeAsync(HOUR + 100);
 
     expect(device.setAvailable).not.toHaveBeenCalled();
   });
