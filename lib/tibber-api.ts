@@ -150,9 +150,7 @@ export class TibberApi {
     this.#homeySettings = homeySettings;
     this.#token = token;
     this.#homeId = homeId;
-    this.#log(
-      `Initialize Tibber client for home ${homeId} using token ${token}`,
-    );
+    this.#log(`Initialize Tibber client for home ${homeId}`);
   }
 
   #getClient(): GraphQLClient {
