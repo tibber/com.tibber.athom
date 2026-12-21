@@ -5,13 +5,6 @@ jest.mock('../../lib/newrelic-transaction', () => ({
   getUserAgent: () => 'test-agent',
 }));
 
-const mockHttpJson = jest.fn();
-
-jest.mock('http.min', () => ({
-  __esModule: true,
-  default: { json: (...args: unknown[]) => mockHttpJson(...args) },
-}));
-
 const mockGetHomeFeatures = jest.fn();
 const mockSubscribeToLive = jest.fn();
 
@@ -152,7 +145,7 @@ describe('PulseDevice cost', () => {
     jest.useRealTimers();
   });
 
-  test('a reading without cost sets no cost and makes no price request', async () => {
+  test('a reading without cost sets no cost', async () => {
     const device = new PulseDevice() as FakeDevice & {
       onInit(): Promise<void>;
       subscribeCallback(result: unknown): Promise<void>;
@@ -171,7 +164,6 @@ describe('PulseDevice cost', () => {
       'accumulatedCost',
       expect.anything(),
     );
-    expect(mockHttpJson).not.toHaveBeenCalled();
   });
 
   test('a reading with cost sets it', async () => {

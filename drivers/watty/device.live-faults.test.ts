@@ -9,13 +9,6 @@ jest.mock('../../lib/newrelic-transaction', () => ({
   getUserAgent: () => 'test-agent',
 }));
 
-// A reading without a cost makes the device look up a price over HTTP; keep
-// that off the network.
-jest.mock('http.min', () => ({
-  __esModule: true,
-  default: { json: jest.fn().mockResolvedValue({ data: { Rows: [] } }) },
-}));
-
 const mockGetHomeFeatures = jest.fn();
 const mockSubscribeToLive = jest.fn();
 
@@ -58,6 +51,7 @@ const WattyDeviceModule = require('./device');
 
 type WattyDevice = FakeDevice & {
   onInit(): Promise<void>;
+  onDeleted(): void;
   subscribeCallback(result: unknown): Promise<void>;
 };
 const WattyDeviceClass: new () => WattyDevice = WattyDeviceModule;
@@ -151,6 +145,17 @@ describe('WattyDevice availability', () => {
     );
   });
 
+  test('says real time is not enabled while it is off', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+
+    const device = new WattyDeviceClass();
+    await device.onInit();
+
+    expect(device.setUnavailable).toHaveBeenCalledWith(
+      'Real time consumption is not enabled for this home.',
+    );
+  });
+
   test('is marked available at start when real time is on', async () => {
     mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
 
@@ -179,6 +184,45 @@ describe('WattyDevice availability', () => {
     await device.onInit();
 
     expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WattyDevice when deleted', () => {
+  test('stops checking while real time is off, and never subscribes', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+
+    const device = new WattyDeviceClass();
+    await device.onInit();
+    device.onDeleted();
+    const callsAtDelete = mockGetHomeFeatures.mock.calls.length;
+
+    // Real time comes back after the device is gone
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+    await jest.advanceTimersByTimeAsync(5 * HOUR);
+
+    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAtDelete);
+    expect(mockSubscribeToLive).not.toHaveBeenCalled();
+    expect(device.setAvailable).not.toHaveBeenCalled();
+  });
+
+  test('does not subscribe when deleted while a check is in flight', async () => {
+    let answer!: (response: unknown) => void;
+    mockGetHomeFeatures.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+
+    const device = new WattyDeviceClass();
+    const started = device.onInit();
+    device.onDeleted();
+    answer(homeResponse(true));
+    await started;
+    await jest.advanceTimersByTimeAsync(HOUR);
+
+    expect(mockSubscribeToLive).not.toHaveBeenCalled();
+    expect(device.setAvailable).not.toHaveBeenCalled();
+    expect(mockGetHomeFeatures).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -227,6 +271,33 @@ describe('WattyDevice power from a live reading', () => {
     });
 
     expect(measurePowerCalls(device)).toEqual([]);
+  });
+
+  test('a reading with meter values and no cost sets the meter values', async () => {
+    await device.subscribeCallback({
+      data: {
+        liveMeasurement: {
+          power: 250,
+          lastMeterConsumption: 1234.567,
+          lastMeterProduction: 89.1,
+        },
+      },
+    });
+
+    expect(device.addCapability).toHaveBeenCalledWith('meter_power.imported');
+    expect(device.addCapability).toHaveBeenCalledWith('meter_power.exported');
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'meter_power.imported',
+      1234.57,
+    );
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'meter_power.exported',
+      89.1,
+    );
+    expect(device.setCapabilityValue).not.toHaveBeenCalledWith(
+      'accumulatedCost',
+      expect.anything(),
+    );
   });
 
   test('production is reported as negative power', async () => {

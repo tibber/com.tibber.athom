@@ -21,7 +21,8 @@ class PulseDevice extends Device {
   #wsSubscription!: Subscription;
   #resubscribeDebounce!: _.DebouncedFunc<() => void>;
   #resubscribeMaxWaitMilliseconds!: number;
-  #realtimeDisabledSince: moment.Moment | null = null;
+  #realtimeDisabled = false;
+  #destroyed = false;
   #powerChangedTrigger!: FlowCardTriggerDevice;
   #consumptionChangedTrigger!: FlowCardTriggerDevice;
   #costChangedTrigger!: FlowCardTriggerDevice;
@@ -100,6 +101,7 @@ class PulseDevice extends Device {
   }
 
   async #subscribeToLive() {
+    if (this.#destroyed) return;
     this.#resubscribeDebounce();
 
     if (typeof this.#wsSubscription?.unsubscribe === 'function') {
@@ -118,11 +120,13 @@ class PulseDevice extends Device {
     let websocketSubscriptionUrl;
     try {
       const { viewer } = await this.#api.getHomeFeatures(this);
+      // The device may have been deleted while the request was in flight
+      if (this.#destroyed) return;
       websocketSubscriptionUrl = viewer.websocketSubscriptionUrl;
 
       if (viewer?.home?.features?.realTimeConsumptionEnabled === false) {
-        if (this.#realtimeDisabledSince === null) {
-          this.#realtimeDisabledSince = moment();
+        if (!this.#realtimeDisabled) {
+          this.#realtimeDisabled = true;
           this.log(
             `Home with id ${
               this.#deviceId
@@ -141,8 +145,8 @@ class PulseDevice extends Device {
         return;
       }
 
-      if (this.#realtimeDisabledSince !== null) {
-        this.#realtimeDisabledSince = null;
+      if (this.#realtimeDisabled) {
+        this.#realtimeDisabled = false;
         this.#resetResubscribeDebounce(this.#resubscribeMaxWaitMilliseconds);
         this.#resubscribeDebounce();
       }
@@ -359,11 +363,14 @@ class PulseDevice extends Device {
   }
 
   destroy() {
+    this.#destroyed = true;
+    // Cancel even if the device never subscribed: while real time is off the
+    // debounce is what keeps checking
+    this.#resubscribeDebounce?.cancel();
     if (typeof this.#wsSubscription?.unsubscribe === 'function') {
       try {
         this.log('Unsubscribing from previous connection');
         this.#wsSubscription.unsubscribe();
-        this.#resubscribeDebounce.cancel();
       } catch (e) {
         this.log('Error unsubscribing from previous connection', e);
       }

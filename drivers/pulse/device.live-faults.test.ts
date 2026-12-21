@@ -9,13 +9,6 @@ jest.mock('../../lib/newrelic-transaction', () => ({
   getUserAgent: () => 'test-agent',
 }));
 
-// A reading without a cost makes the device look up a price over HTTP; keep
-// that off the network.
-jest.mock('http.min', () => ({
-  __esModule: true,
-  default: { json: jest.fn().mockResolvedValue({ data: { Rows: [] } }) },
-}));
-
 const mockGetHomeFeatures = jest.fn();
 const mockSubscribeToLive = jest.fn();
 
@@ -58,6 +51,7 @@ const PulseDeviceModule = require('./device');
 
 type PulseDevice = FakeDevice & {
   onInit(): Promise<void>;
+  onDeleted(): void;
   subscribeCallback(result: unknown): Promise<void>;
 };
 const PulseDeviceClass: new () => PulseDevice = PulseDeviceModule;
@@ -148,6 +142,45 @@ describe('PulseDevice availability', () => {
     await device.onInit();
 
     expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('PulseDevice when deleted', () => {
+  test('stops checking while real time is off, and never subscribes', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+
+    const device = new PulseDeviceClass();
+    await device.onInit();
+    device.onDeleted();
+    const callsAtDelete = mockGetHomeFeatures.mock.calls.length;
+
+    // Real time comes back after the device is gone
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+    await jest.advanceTimersByTimeAsync(5 * HOUR);
+
+    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAtDelete);
+    expect(mockSubscribeToLive).not.toHaveBeenCalled();
+    expect(device.setAvailable).not.toHaveBeenCalled();
+  });
+
+  test('does not subscribe when deleted while a check is in flight', async () => {
+    let answer!: (response: unknown) => void;
+    mockGetHomeFeatures.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+
+    const device = new PulseDeviceClass();
+    const started = device.onInit();
+    device.onDeleted();
+    answer(homeResponse(true));
+    await started;
+    await jest.advanceTimersByTimeAsync(HOUR);
+
+    expect(mockSubscribeToLive).not.toHaveBeenCalled();
+    expect(device.setAvailable).not.toHaveBeenCalled();
+    expect(mockGetHomeFeatures).toHaveBeenCalledTimes(1);
   });
 });
 
