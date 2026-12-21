@@ -1,0 +1,193 @@
+// Keeps this file's declarations out of the global scope shared with the
+// other spec files
+export {};
+
+jest.mock('../../lib/newrelic-transaction', () => ({
+  startTransaction: (_n: string, _g: string, fn: () => unknown) => fn(),
+  startSegment: (_n: string, _r: boolean, fn: () => unknown) => fn(),
+  noticeError: jest.fn(),
+  getUserAgent: () => 'test-agent',
+}));
+
+// A reading without a cost makes the device look up a price over HTTP; keep
+// that off the network.
+jest.mock('http.min', () => ({
+  __esModule: true,
+  default: { json: jest.fn().mockResolvedValue({ data: { Rows: [] } }) },
+}));
+
+const mockGetHomeFeatures = jest.fn();
+const mockSubscribeToLive = jest.fn();
+
+jest.mock('../../lib/tibber-api', () => ({
+  TibberApi: jest.fn().mockImplementation(() => ({
+    getHomeFeatures: mockGetHomeFeatures,
+    subscribeToLive: mockSubscribeToLive,
+    getDefaultToken: () => 'token-1',
+  })),
+}));
+
+// Minimal Homey Device stand-in: only the surface PulseDevice touches
+class FakeDevice {
+  homey = {
+    settings: {},
+    flow: {
+      getDeviceTriggerCard: () => ({
+        trigger: jest.fn().mockResolvedValue(undefined),
+      }),
+    },
+    platform: 'local',
+    api: { realtime: jest.fn().mockResolvedValue(undefined) },
+    setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
+  };
+  log = jest.fn();
+  getData = () => ({ id: 'home-1', t: 'token-1' });
+  getName = () => 'Test Pulse';
+  getSetting = (_key: string) => null;
+  setUnavailable = jest.fn().mockResolvedValue(undefined);
+  setAvailable = jest.fn().mockResolvedValue(undefined);
+  setCapabilityValue = jest.fn().mockResolvedValue(undefined);
+  hasCapability = () => false;
+  addCapability = jest.fn().mockResolvedValue(undefined);
+}
+
+jest.mock('homey', () => ({ Device: FakeDevice, env: {} }), { virtual: true });
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const PulseDeviceModule = require('./device');
+
+type PulseDevice = FakeDevice & {
+  onInit(): Promise<void>;
+  subscribeCallback(result: unknown): Promise<void>;
+};
+const PulseDeviceClass: new () => PulseDevice = PulseDeviceModule;
+
+const HOUR = 60 * 60 * 1000;
+
+const fakeSubscription = () => ({
+  subscribe: jest.fn().mockReturnValue({ unsubscribe: jest.fn() }),
+});
+
+function homeResponse(realTimeConsumptionEnabled: boolean | null) {
+  return {
+    viewer: {
+      websocketSubscriptionUrl: 'wss://fake',
+      home: { features: { realTimeConsumptionEnabled } },
+    },
+  };
+}
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  mockSubscribeToLive.mockReturnValue(fakeSubscription());
+});
+
+afterEach(() => {
+  jest.clearAllMocks();
+  jest.useRealTimers();
+});
+
+describe('PulseDevice availability', () => {
+  test('is marked available when a later check says real time is on', async () => {
+    mockGetHomeFeatures
+      .mockResolvedValueOnce(homeResponse(false))
+      .mockResolvedValue(homeResponse(true));
+
+    const device = new PulseDeviceClass();
+    await device.onInit();
+
+    expect(device.setUnavailable).toHaveBeenCalledTimes(1);
+    expect(device.setAvailable).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(HOUR + 100);
+
+    expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
+    expect(device.setAvailable).toHaveBeenCalledTimes(1);
+  });
+
+  test('is marked available at start when real time is on', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+
+    const device = new PulseDeviceClass();
+    await device.onInit();
+
+    expect(device.setAvailable).toHaveBeenCalledTimes(1);
+    expect(device.setUnavailable).not.toHaveBeenCalled();
+  });
+
+  test('is not marked available while real time is off', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+
+    const device = new PulseDeviceClass();
+    await device.onInit();
+    await jest.advanceTimersByTimeAsync(HOUR + 100);
+
+    expect(device.setAvailable).not.toHaveBeenCalled();
+  });
+
+  test('still subscribes when marking available fails', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+
+    const device = new PulseDeviceClass();
+    device.setAvailable.mockRejectedValueOnce(new Error('homey'));
+    await device.onInit();
+
+    expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('PulseDevice power from a live reading', () => {
+  const measurePowerCalls = (d: FakeDevice) =>
+    d.setCapabilityValue.mock.calls.filter(([id]) => id === 'measure_power');
+
+  let device: PulseDevice;
+
+  beforeEach(async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+    device = new PulseDeviceClass();
+    await device.onInit();
+  });
+
+  test('a reading with power sets power', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 250 } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([['measure_power', 250]]);
+  });
+
+  test('a reading with no measurement sets no capability', async () => {
+    await device.subscribeCallback({ data: { liveMeasurement: null } });
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(device.setCapabilityValue).not.toHaveBeenCalled();
+  });
+
+  test('a reading with no power value sets no power but still sets the rest', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { currentL1: 4.2 } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([]);
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'measure_current.L1',
+      4.2,
+    );
+  });
+
+  test('0 W with no production seen yet sets no power', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0, powerProduction: null } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([]);
+  });
+
+  test('production is reported as negative power', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0, powerProduction: 300 } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([['measure_power', -300]]);
+  });
+});
