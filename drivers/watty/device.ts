@@ -1,20 +1,15 @@
 import { Device, FlowCardTriggerDevice } from 'homey';
 import moment from 'moment-timezone';
-import http from 'http.min';
 import { Subscription } from 'zen-observable-ts';
 import _ from 'lodash';
 import { LiveMeasurement, TibberApi } from '../../lib/tibber-api';
-import { NordPoolPriceResult } from '../../lib/types';
-import { startTransaction, noticeError } from '../../lib/newrelic-transaction';
+import { noticeError } from '../../lib/newrelic-transaction';
 import { randomBetweenRange } from '../../lib/helpers';
 
 class WattyDevice extends Device {
   #api!: TibberApi;
   #deviceId!: string;
   #throttle!: number;
-  #currency?: string;
-  #cachedNordPoolPrice: { hour: number; price: number } | null = null;
-  #area?: string;
   #prevPowerProduction?: number;
   #prevUpdate?: moment.Moment;
   #prevPower?: number;
@@ -95,16 +90,6 @@ class WattyDevice extends Device {
     if (changedKeys.includes('pulse_throttle')) {
       this.log('Updated throttle value: ', newSettings.pulse_throttle);
       this.#throttle = Number(newSettings.pulse_throttle) || 30;
-    }
-    if (changedKeys.includes('pulse_currency')) {
-      this.log('Updated currency value: ', newSettings.pulse_currency);
-      this.#currency = newSettings.pulse_currency;
-      this.#cachedNordPoolPrice = null;
-    }
-    if (changedKeys.includes('pulse_area')) {
-      this.log('Updated area value: ', newSettings.pulse_area);
-      this.#area = newSettings.pulse_area;
-      this.#cachedNordPoolPrice = null;
     }
   }
 
@@ -294,68 +279,7 @@ class WattyDevice extends Device {
       }
     }
 
-    let cost = result.data?.liveMeasurement?.accumulatedCost;
-    if (cost === undefined || cost === null) {
-      try {
-        const now = moment();
-        if (
-          this.#cachedNordPoolPrice === null ||
-          this.#cachedNordPoolPrice.hour !== now.hour()
-        ) {
-          const area = this.#area || 'Oslo';
-          const currency = this.#currency || 'NOK';
-          this.log(
-            `Using Nord Pool prices. Currency: ${currency} - Area: ${area}`,
-          );
-          const priceResult = await startTransaction(
-            'GetNordPoolPrices.Watty',
-            'External',
-            () =>
-              http.json<NordPoolPriceResult>(
-                `https://www.nordpoolgroup.com/api/marketdata/page/10?currency=${currency},${currency},${currency},${currency}&endDate=${moment()
-                  .tz('Europe/Oslo')
-                  .format('DD-MM-YYYY')}`,
-              ),
-          );
-          const filteredRows = (priceResult?.data.Rows ?? [])
-            .filter(
-              (row) =>
-                !row.IsExtraRow &&
-                moment.tz(row.StartTime, 'Europe/Oslo').isBefore(now) &&
-                moment.tz(row.EndTime, 'Europe/Oslo').isAfter(now),
-            )
-            .map((row) => row.Columns);
-
-          const areaCurrentPrice = filteredRows.length
-            ? filteredRows[0].find((a: { Name: string }) => a.Name === area)
-            : undefined;
-
-          if (areaCurrentPrice !== undefined) {
-            const currentPrice =
-              Number(
-                areaCurrentPrice.Value.replace(',', '.')
-                  .replace(' ', '')
-                  .trim(),
-              ) / 1000;
-
-            this.#cachedNordPoolPrice = {
-              hour: now.hour(),
-              price: currentPrice,
-            };
-            this.log(
-              `Found price for system time ${now.format()} for area ${area} ${currentPrice}`,
-            );
-          }
-        }
-
-        if (typeof this.#cachedNordPoolPrice?.price !== 'number') return;
-
-        cost = this.#cachedNordPoolPrice!.price * consumption!;
-      } catch (e) {
-        console.error('Error fetching prices from Nord Pool', e);
-      }
-    }
-
+    const cost = result.data?.liveMeasurement?.accumulatedCost;
     if (cost !== undefined && cost !== null) {
       const fixedCost = Number(cost.toFixed(2));
       if (fixedCost !== this.#prevCost) {
