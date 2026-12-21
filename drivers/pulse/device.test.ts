@@ -93,21 +93,19 @@ describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
     );
   });
 
-  test('stops retrying after 24 hours of persistent false', async () => {
+  test('keeps retrying every hour after 24 hours of persistent false', async () => {
     mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
 
     const device = new PulseDevice();
     await device.onInit();
 
-    // Advance past 24h so the diff check triggers the cancel
     jest.setSystemTime(Date.now() + 25 * 60 * 60 * 1000);
     await jest.advanceTimersByTimeAsync(60 * 60 * 1000 + 100);
 
     const callsAt24h = mockGetHomeFeatures.mock.calls.length;
 
-    // No further retries
     await jest.advanceTimersByTimeAsync(5 * 60 * 60 * 1000);
-    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAt24h);
+    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAt24h + 5);
   });
 
   test('reconnects and restores normal debounce interval when flag recovers', async () => {

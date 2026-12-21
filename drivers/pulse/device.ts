@@ -141,27 +141,18 @@ class PulseDevice extends Device {
           this.log(
             `Home with id ${
               this.#deviceId
-            } does not have real time consumption enabled. Will retry for 24 hours before giving up.`,
+            } does not have real time consumption enabled. Will check again every hour.`,
           );
           this.#resetResubscribeDebounce(60 * 60 * 1000);
         }
 
-        const disabledHours = moment().diff(
-          this.#realtimeDisabledSince,
-          'hours',
-        );
         await this.setUnavailable(
           'Real time consumption is not enabled for this home.',
         );
 
-        if (disabledHours >= 24) {
-          this.log(
-            `Real time consumption has been disabled for ${disabledHours} hours. Stopping retries.`,
-          );
-          this.#resubscribeDebounce.cancel();
-        } else {
-          this.#resubscribeDebounce();
-        }
+        // Keep checking, so the device becomes available again once real
+        // time consumption is back
+        this.#resubscribeDebounce();
         return;
       }
 
