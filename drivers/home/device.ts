@@ -322,16 +322,6 @@ export class HomeDevice extends Device {
         ),
       );
 
-      this.#failingSince = null;
-      this.#checksScheduled = 0;
-      // An earlier update may have marked the device unavailable (home not
-      // found or token refused), and Homey keeps that across restarts
-      if (!this.getAvailable()) {
-        await this.setAvailable().catch((e: unknown) =>
-          this.log('Error marking device available', e),
-        );
-      }
-
       const now = moment();
 
       try {
@@ -343,6 +333,18 @@ export class HomeDevice extends Device {
       if (this.#isConsumptionReportEnabled()) {
         this.log(`Consumption report enabled. Begin update`);
         await this.#generateConsumptionReport(now);
+      }
+
+      // The update worked only if it got this far: with prices cached, the
+      // consumption fetch above is the one call that can still be refused.
+      // An earlier update may have marked the device unavailable (home not
+      // found or token refused), and Homey keeps that across restarts
+      this.#failingSince = null;
+      this.#checksScheduled = 0;
+      if (!this.getAvailable()) {
+        await this.setAvailable().catch((e: unknown) =>
+          this.log('Error marking device available', e),
+        );
       }
 
       const nextUpdateTime = moment()

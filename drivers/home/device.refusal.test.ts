@@ -10,10 +10,12 @@ jest.mock('../../lib/newrelic-transaction', () => ({
 }));
 
 const mockPopulateCachedPriceInfos = jest.fn();
+const mockGetConsumptionData = jest.fn();
 
 jest.mock('../../lib/tibber-api', () => ({
   TibberApi: jest.fn().mockImplementation(() => ({
     populateCachedPriceInfos: mockPopulateCachedPriceInfos,
+    getConsumptionData: mockGetConsumptionData,
     hourlyPrices: [],
   })),
 }));
@@ -27,8 +29,10 @@ const mockCard = () => ({
 // updates
 class FakeDevice {
   available = true;
+  settings: Record<string, unknown> = {};
   homey = {
-    settings: { set: jest.fn() },
+    // No consumption has been logged yet
+    settings: { set: jest.fn(), get: jest.fn().mockReturnValue(undefined) },
     flow: {
       getDeviceTriggerCard: mockCard,
       getConditionCard: mockCard,
@@ -41,7 +45,7 @@ class FakeDevice {
   log = jest.fn();
   getData = () => ({ id: 'home-1', t: 'token-1', address: 'an address' });
   getName = () => 'Test home';
-  getSetting = (_key: string) => null;
+  getSetting = (key: string) => this.settings[key] ?? null;
   getAvailable = () => this.available;
   setUnavailable = jest.fn().mockImplementation(async () => {
     this.available = false;
@@ -221,6 +225,72 @@ describe.each([
     expect(device.setAvailable).not.toHaveBeenCalled();
   });
 });
+
+describe.each([
+  ['home not found', 'HOME_NOT_FOUND'],
+  ['a refused token', 'UNAUTHENTICATED'],
+])(
+  'HomeDevice with prices cached when the consumption fetch is answered with %s',
+  (_name, code) => {
+    // With prices cached the price call makes no request and works, so the
+    // consumption fetch is the only call of the update that is refused
+    function consumptionRefused() {
+      const start = Date.now();
+      const hours: number[] = [];
+      mockPopulateCachedPriceInfos.mockResolvedValue(undefined);
+      mockGetConsumptionData.mockImplementation(async () => {
+        hours.push(Math.round((Date.now() - start) / HOUR));
+        throw accessError(code);
+      });
+      return () => hours;
+    }
+
+    function consumptionReportOn() {
+      const device = new HomeDeviceClass();
+      device.settings.enable_consumption_report = true;
+      return device;
+    }
+
+    test('stays unavailable, updates again after 1, 2, 4, 8 and 16 hours, then daily, and stops after 30 days', async () => {
+      const fetchedAtHours = consumptionRefused();
+
+      const device = consumptionReportOn();
+      await device.onInit();
+      await jest.advanceTimersByTimeAsync(40 * DAY);
+
+      // Marked unavailable by every refused update, and never available
+      // in between
+      expect(device.setUnavailable).toHaveBeenCalledTimes(35);
+      expect(device.setAvailable).not.toHaveBeenCalled();
+      expect(device.available).toBe(false);
+      // The prices were fetched at each of those updates too
+      expect(mockPopulateCachedPriceInfos.mock.calls.length).toBe(35);
+      expect(fetchedAtHours()).toHaveLength(35);
+      expect(fetchedAtHours().slice(0, 7)).toEqual([0, 1, 3, 7, 15, 31, 55]);
+      expect(fetchedAtHours()[34]).toBe(31 + 29 * 24);
+    });
+
+    test('is marked available when a later consumption fetch works', async () => {
+      consumptionRefused();
+      mockGetConsumptionData
+        .mockRejectedValueOnce(accessError(code))
+        .mockRejectedValueOnce(accessError(code))
+        .mockResolvedValue({ viewer: { home: null } });
+
+      const device = consumptionReportOn();
+      await device.onInit();
+      expect(device.available).toBe(false);
+
+      // The updates are at 0, 1 and 3 hours
+      await jest.advanceTimersByTimeAsync(HOUR + 1000);
+      expect(device.available).toBe(false);
+      await jest.advanceTimersByTimeAsync(2 * HOUR);
+
+      expect(device.setAvailable).toHaveBeenCalledTimes(1);
+      expect(device.available).toBe(true);
+    });
+  },
+);
 
 describe('HomeDevice retry spread', () => {
   // Replaces the price fetch with a refusal and returns the waits, in
