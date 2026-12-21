@@ -151,8 +151,10 @@ class WattyDevice extends Device {
         this.#resubscribeDebounce();
       }
 
-      // An earlier check may have marked the device unavailable because real
-      // time consumption was off; nothing else marks it available again.
+      // An earlier check may have marked the device unavailable: real time
+      // consumption was off, the home was not found or the token was invalid
+      // (the last two are set in getHomeFeatures). Nothing else marks it
+      // available again.
       await this.setAvailable().catch((e: unknown) =>
         this.log('Error marking device available', e),
       );
@@ -218,8 +220,9 @@ class WattyDevice extends Device {
 
     this.#prevUpdate = moment();
 
-    // A power of 0 with no production seen yet is 0 W. Without a power value
-    // this is NaN, and the update is skipped.
+    // While no production has been seen, a power of 0 is 0 W and a reading
+    // with no power value gives NaN, which skips the update. Once production
+    // has been seen, its last value stands in for both.
     const measurePower =
       power ||
       -powerProduction! ||

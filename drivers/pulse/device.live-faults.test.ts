@@ -143,6 +143,32 @@ describe('PulseDevice availability', () => {
 
     expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
   });
+
+  test('is marked available when a later check works after the home was not found', async () => {
+    mockGetHomeFeatures.mockImplementationOnce(
+      async (d: { setUnavailable(reason: string): Promise<void> }) => {
+        await d.setUnavailable(
+          'Tibber home with specified id not found. Please re-add device.',
+        );
+        throw Object.assign(new Error('Home not found'), {
+          response: { errors: [{ extensions: { code: 'HOME_NOT_FOUND' } }] },
+        });
+      },
+    );
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+
+    const device = new PulseDeviceClass();
+    await device.onInit();
+
+    expect(device.setUnavailable).toHaveBeenCalledTimes(1);
+    expect(device.setAvailable).not.toHaveBeenCalled();
+
+    // The watchdog is 10 minutes
+    await jest.advanceTimersByTimeAsync(11 * 60 * 1000);
+
+    expect(device.setAvailable).toHaveBeenCalledTimes(1);
+    expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('PulseDevice when deleted', () => {
@@ -202,6 +228,52 @@ describe('PulseDevice when deleted', () => {
     expect(mockSubscribeToLive).not.toHaveBeenCalled();
     expect(device.setAvailable).not.toHaveBeenCalled();
     expect(mockGetHomeFeatures).toHaveBeenCalledTimes(1);
+  });
+
+  test('stops checking when deleted while it is being marked unavailable', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+    let markUnavailable!: () => void;
+
+    const device = new PulseDeviceClass();
+    device.setUnavailable.mockReturnValue(
+      new Promise<void>((resolve) => {
+        markUnavailable = resolve;
+      }),
+    );
+    const started = device.onInit();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(device.setUnavailable).toHaveBeenCalledTimes(1);
+
+    device.onDeleted();
+    markUnavailable();
+    await started;
+    const callsAtDelete = mockGetHomeFeatures.mock.calls.length;
+
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+    await jest.advanceTimersByTimeAsync(5 * HOUR);
+
+    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAtDelete);
+    expect(mockSubscribeToLive).not.toHaveBeenCalled();
+  });
+
+  test('stops checking when deleted after a subscription error', async () => {
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+
+    const device = new PulseDeviceClass();
+    await device.onInit();
+    expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
+
+    // The error callback schedules a resubscribe 5 to 120 seconds later
+    const onError =
+      mockSubscribeToLive.mock.results[0].value.subscribe.mock.calls[0][1];
+    onError(new Error('Unexpected server response: 503'));
+    device.onDeleted();
+    const callsAtDelete = mockGetHomeFeatures.mock.calls.length;
+
+    await jest.advanceTimersByTimeAsync(5 * HOUR);
+
+    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAtDelete);
+    expect(mockSubscribeToLive).toHaveBeenCalledTimes(1);
   });
 });
 
