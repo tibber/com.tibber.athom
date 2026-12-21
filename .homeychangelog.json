@@ -211,5 +211,8 @@
   },
   "1.10.5": {
     "en": "Keep pulse watchdog running for 24 hours after last update to better handle cases where the Tibber API returns incomplete data for an extended period of time."
+  },
+  "1.10.6": {
+    "en": "Pulse and Watty no longer show \"not a number\" for live power, and become available again on their own after a short interruption in live data. The Nord Pool price fallback settings for Pulse and Watty have been removed."
   }
 }
