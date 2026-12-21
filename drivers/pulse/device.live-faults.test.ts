@@ -620,9 +620,44 @@ describe('PulseDevice power from a live reading', () => {
     ]);
   });
 
-  test('0 W does not show production from before the last update', async () => {
+  test('0 W shows the last production when production is reported less often than the throttle', async () => {
     await device.subscribeCallback({
       data: { liveMeasurement: { power: 0, powerProduction: 300 } },
+    });
+    // The next reading is past the 30-second throttle and has no production
+    await jest.advanceTimersByTimeAsync(31 * 1000);
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0 } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([
+      ['measure_power', -300],
+      ['measure_power', -300],
+    ]);
+  });
+
+  test('0 W does not show a production value seen more than 60 seconds ago', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0, powerProduction: 300 } },
+    });
+    await jest.advanceTimersByTimeAsync(61 * 1000);
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0 } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([
+      ['measure_power', -300],
+      ['measure_power', 0],
+    ]);
+  });
+
+  test('0 W shows the production seen within the last 60 seconds, and 0 W after that', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0, powerProduction: 300 } },
+    });
+    await jest.advanceTimersByTimeAsync(60 * 1000);
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0 } },
     });
     await jest.advanceTimersByTimeAsync(31 * 1000);
     await device.subscribeCallback({
@@ -631,7 +666,46 @@ describe('PulseDevice power from a live reading', () => {
 
     expect(measurePowerCalls(device)).toEqual([
       ['measure_power', -300],
+      ['measure_power', -300],
       ['measure_power', 0],
+    ]);
+  });
+
+  test('a later production of 0, in a reading the throttle drops, clears the production', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 100 } },
+    });
+    await jest.advanceTimersByTimeAsync(5 * 1000);
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0, powerProduction: 300 } },
+    });
+    await jest.advanceTimersByTimeAsync(5 * 1000);
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0, powerProduction: 0 } },
+    });
+    await jest.advanceTimersByTimeAsync(25 * 1000);
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0 } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([
+      ['measure_power', 100],
+      ['measure_power', 0],
+    ]);
+  });
+
+  test('a null production does not clear the production', async () => {
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0, powerProduction: 300 } },
+    });
+    await jest.advanceTimersByTimeAsync(31 * 1000);
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 0, powerProduction: null } },
+    });
+
+    expect(measurePowerCalls(device)).toEqual([
+      ['measure_power', -300],
+      ['measure_power', -300],
     ]);
   });
 });

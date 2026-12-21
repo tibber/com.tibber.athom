@@ -12,11 +12,14 @@ import {
   spreadLiveCheckDelayMs,
 } from '../../lib/live-check-backoff';
 
+// How long a production value is used for a reading with a power of 0
+const PRODUCTION_MEMORY_MS = 60 * 1000;
+
 class WattyDevice extends Device {
   #api!: TibberApi;
   #deviceId!: string;
   #throttle!: number;
-  #productionSinceUpdate?: number;
+  #lastProduction?: { watts: number; seenAt: moment.Moment };
   #prevUpdate?: moment.Moment;
   #prevPower?: number;
   #prevCurrentL1?: number;
@@ -246,10 +249,11 @@ class WattyDevice extends Device {
     const power = result.data?.liveMeasurement?.power;
     const powerProduction = result.data?.liveMeasurement?.powerProduction;
 
-    // Production can be reported less often than power. Keep what readings
-    // skipped by the throttle carried, so that a power of 0 in the reading
-    // that is used is not shown as 0 while the home is producing.
-    if (powerProduction) this.#productionSinceUpdate = powerProduction;
+    // Production can be reported less often than power. Keep the last value
+    // reported, 0 included, even from a reading the throttle drops, so that a
+    // power of 0 is not shown as 0 while the home is producing.
+    if (powerProduction !== null && powerProduction !== undefined)
+      this.#lastProduction = { watts: powerProduction, seenAt: moment() };
 
     if (
       this.#prevUpdate &&
@@ -259,11 +263,13 @@ class WattyDevice extends Device {
 
     this.#prevUpdate = moment();
 
-    const production = powerProduction || this.#productionSinceUpdate;
-    this.#productionSinceUpdate = undefined;
-
-    // A reading with no power value updates nothing. A power of 0 is 0 W, or
-    // minus the production seen since the last update.
+    // A reading with no power value updates nothing. A power of 0 is minus the
+    // last production value if it was seen within the last 60 seconds, else 0.
+    const production =
+      this.#lastProduction &&
+      moment().diff(this.#lastProduction.seenAt) <= PRODUCTION_MEMORY_MS
+        ? this.#lastProduction.watts
+        : 0;
     const measurePower = Number.isFinite(power)
       ? power || (production ? -production : 0)
       : undefined;
