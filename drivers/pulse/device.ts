@@ -5,12 +5,17 @@ import _ from 'lodash';
 import { LiveMeasurement, TibberApi } from '../../lib/tibber-api';
 import { noticeError } from '../../lib/newrelic-transaction';
 import { randomBetweenRange } from '../../lib/helpers';
+import {
+  LIVE_CHECK_GIVE_UP_MS,
+  isHomeAccessError,
+  nextLiveCheckDelayMs,
+} from '../../lib/live-check-backoff';
 
 class PulseDevice extends Device {
   #api!: TibberApi;
   #deviceId!: string;
   #throttle!: number;
-  #prevPowerProduction?: number;
+  #productionSinceUpdate?: number;
   #prevUpdate?: moment.Moment;
   #prevPower?: number;
   #prevCurrentL1?: number;
@@ -21,7 +26,8 @@ class PulseDevice extends Device {
   #wsSubscription!: Subscription;
   #resubscribeDebounce!: _.DebouncedFunc<() => void>;
   #resubscribeMaxWaitMilliseconds!: number;
-  #realtimeDisabledSince: moment.Moment | null = null;
+  #failingSince: moment.Moment | null = null;
+  #checksScheduled = 0;
   #destroyed = false;
   #powerChangedTrigger!: FlowCardTriggerDevice;
   #consumptionChangedTrigger!: FlowCardTriggerDevice;
@@ -100,6 +106,33 @@ class PulseDevice extends Device {
     );
   }
 
+  // Real time consumption off, home not found and a refused token share one
+  // schedule: check again after 1, 2, 4, 8 and 16 hours, then every 24 hours,
+  // and stop 30 days after the first failure. A check that works clears it.
+  #backOff(cause: string) {
+    if (this.#destroyed) return;
+
+    if (this.#failingSince === null) {
+      this.#failingSince = moment();
+      this.#checksScheduled = 0;
+    }
+
+    const failingMs = moment().diff(this.#failingSince);
+    if (failingMs >= LIVE_CHECK_GIVE_UP_MS) {
+      this.log(`${cause}. Failing for 30 days. Stopping checks.`);
+      this.#resubscribeDebounce.cancel();
+      return;
+    }
+
+    const delayMs = nextLiveCheckDelayMs(this.#checksScheduled);
+    this.#checksScheduled += 1;
+    this.log(
+      `${cause}. Will check again in ${delayMs / (60 * 60 * 1000)} hours.`,
+    );
+    this.#resetResubscribeDebounce(delayMs);
+    this.#resubscribeDebounce();
+  }
+
   async #subscribeToLive() {
     if (this.#destroyed) return;
     this.#resubscribeDebounce();
@@ -125,39 +158,20 @@ class PulseDevice extends Device {
       websocketSubscriptionUrl = viewer.websocketSubscriptionUrl;
 
       if (viewer?.home?.features?.realTimeConsumptionEnabled === false) {
-        if (this.#realtimeDisabledSince === null) {
-          this.#realtimeDisabledSince = moment();
-          this.log(
-            `Home with id ${
-              this.#deviceId
-            } does not have real time consumption enabled. Will check again every hour for 24 hours before giving up.`,
-          );
-          this.#resetResubscribeDebounce(60 * 60 * 1000);
-        }
-
-        const disabledHours = moment().diff(
-          this.#realtimeDisabledSince,
-          'hours',
+        this.#backOff(
+          `Home with id ${
+            this.#deviceId
+          } does not have real time consumption enabled`,
         );
         await this.setUnavailable(
-          'Real time consumption is not enabled for this home.',
+          'Real time consumption is not enabled for this home. Turn it on and restart the Tibber app on Homey. The device stops checking after 30 days.',
         );
-
-        if (disabledHours >= 24) {
-          this.log(
-            `Real time consumption has been disabled for ${disabledHours} hours. Stopping retries.`,
-          );
-          this.#resubscribeDebounce.cancel();
-        } else {
-          // Keep checking for 24 hours, so the device becomes available
-          // again if real time consumption comes back
-          this.#resubscribeDebounce();
-        }
         return;
       }
 
-      if (this.#realtimeDisabledSince !== null) {
-        this.#realtimeDisabledSince = null;
+      if (this.#failingSince !== null) {
+        this.#failingSince = null;
+        this.#checksScheduled = 0;
         this.#resetResubscribeDebounce(this.#resubscribeMaxWaitMilliseconds);
         this.#resubscribeDebounce();
       }
@@ -171,6 +185,10 @@ class PulseDevice extends Device {
       );
     } catch (e) {
       this.log('Error fetching home features', e);
+      // getHomeFeatures has marked the device unavailable for these two
+      if (isHomeAccessError(e))
+        this.#backOff('Home not found or access token refused');
+
       return;
     }
 
@@ -220,7 +238,10 @@ class PulseDevice extends Device {
 
     const power = result.data?.liveMeasurement?.power;
     const powerProduction = result.data?.liveMeasurement?.powerProduction;
-    if (powerProduction) this.#prevPowerProduction = powerProduction;
+    // Production can be reported less often than power. Keep what readings
+    // skipped by the throttle carried, so that a power of 0 in the reading
+    // that is used is not shown as 0 while the home is producing.
+    if (powerProduction) this.#productionSinceUpdate = powerProduction;
 
     if (
       this.#prevUpdate &&
@@ -230,15 +251,15 @@ class PulseDevice extends Device {
 
     this.#prevUpdate = moment();
 
-    // While no production has been seen, a power of 0 is 0 W and a reading
-    // with no power value gives NaN, which skips the update. Once production
-    // has been seen, its last value stands in for both.
-    const measurePower =
-      power ||
-      -powerProduction! ||
-      -this.#prevPowerProduction! ||
-      (Number.isFinite(power) ? 0 : NaN);
-    if (Number.isFinite(measurePower)) {
+    const production = powerProduction || this.#productionSinceUpdate;
+    this.#productionSinceUpdate = undefined;
+
+    // A reading with no power value updates nothing. A power of 0 is 0 W, or
+    // minus the production seen since the last update.
+    const measurePower = Number.isFinite(power)
+      ? power || (production ? -production : 0)
+      : undefined;
+    if (measurePower !== undefined) {
       this.log(`Set 'measure_power' capability to`, measurePower);
       this.setCapabilityValue('measure_power', measurePower)
         .catch(console.error)
@@ -309,7 +330,7 @@ class PulseDevice extends Device {
     }
 
     const consumption = result.data?.liveMeasurement?.accumulatedConsumption;
-    if (consumption !== undefined) {
+    if (consumption !== undefined && consumption !== null) {
       const fixedConsumption = Number(consumption.toFixed(2));
       if (fixedConsumption !== this.#prevConsumption) {
         if (fixedConsumption < this.#prevConsumption!) {
@@ -336,16 +357,16 @@ class PulseDevice extends Device {
     const cost = result.data?.liveMeasurement?.accumulatedCost;
     if (cost !== undefined && cost !== null) {
       const fixedCost = Number(cost.toFixed(2));
-      if (fixedCost === this.#prevCost) return;
-
-      this.#prevCost = fixedCost;
-      this.setCapabilityValue('accumulatedCost', fixedCost)
-        .catch(console.error)
-        .finally(() => {
-          this.#costChangedTrigger
-            .trigger(this, { cost: fixedCost })
-            .catch(console.error);
-        });
+      if (fixedCost !== this.#prevCost) {
+        this.#prevCost = fixedCost;
+        this.setCapabilityValue('accumulatedCost', fixedCost)
+          .catch(console.error)
+          .finally(() => {
+            this.#costChangedTrigger
+              .trigger(this, { cost: fixedCost })
+              .catch(console.error);
+          });
+      }
     }
 
     const lastMeterConsumption =

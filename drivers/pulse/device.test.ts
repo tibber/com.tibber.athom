@@ -80,7 +80,7 @@ describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
     await device.onInit();
 
     expect(device.setUnavailable).toHaveBeenCalledWith(
-      'Real time consumption is not enabled for this home.',
+      'Real time consumption is not enabled for this home. Turn it on and restart the Tibber app on Homey. The device stops checking after 30 days.',
     );
     expect(mockSubscribeToLive).not.toHaveBeenCalled();
     const callsAfterInit = mockGetHomeFeatures.mock.calls.length;
@@ -93,20 +93,26 @@ describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
     );
   });
 
-  test('checks every hour for 24 hours, then stops while real time stays off', async () => {
-    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+  test('checks after 1, 2, 4, 8 and 16 hours, then daily, and stops 30 days after the first failure', async () => {
+    const HOUR = 60 * 60 * 1000;
+    const start = Date.now();
+    const checkedAtHours: number[] = [];
+    mockGetHomeFeatures.mockImplementation(async () => {
+      checkedAtHours.push(Math.round((Date.now() - start) / HOUR));
+      return homeResponse(false);
+    });
 
     const device = new PulseDevice();
     await device.onInit();
-    const callsAtStart = mockGetHomeFeatures.mock.calls.length;
 
-    await jest.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 + 1000);
+    await jest.advanceTimersByTimeAsync(40 * 24 * HOUR);
 
-    // One check each hour for 24 hours, the last of them the one that stops
-    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAtStart + 24);
-
-    await jest.advanceTimersByTimeAsync(5 * 60 * 60 * 1000);
-    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAtStart + 24);
+    // The first check fails at 0 hours. The check that finds 30 days or more
+    // gone since then is the last one: 5 checks with growing waits, then 29
+    // daily ones, 34 after the first.
+    expect(checkedAtHours).toHaveLength(35);
+    expect(checkedAtHours.slice(0, 8)).toEqual([0, 1, 3, 7, 15, 31, 55, 79]);
+    expect(checkedAtHours[34]).toBe(31 + 29 * 24);
     expect(mockSubscribeToLive).not.toHaveBeenCalled();
   });
 
@@ -182,6 +188,78 @@ describe('PulseDevice cost', () => {
     expect(device.setCapabilityValue).toHaveBeenCalledWith(
       'accumulatedCost',
       12.35,
+    );
+  });
+
+  test('imported and exported meter values update when the cost is unchanged', async () => {
+    const device = new PulseDevice() as FakeDevice & {
+      onInit(): Promise<void>;
+      subscribeCallback(result: unknown): Promise<void>;
+    };
+    await device.onInit();
+
+    await device.subscribeCallback({
+      data: {
+        liveMeasurement: {
+          power: 100,
+          accumulatedCost: 12.345,
+          lastMeterConsumption: 1000.1,
+          lastMeterProduction: 50.1,
+        },
+      },
+    });
+    await jest.advanceTimersByTimeAsync(31 * 1000);
+    await device.subscribeCallback({
+      data: {
+        liveMeasurement: {
+          power: 100,
+          accumulatedCost: 12.345,
+          lastMeterConsumption: 1000.2,
+          lastMeterProduction: 50.2,
+        },
+      },
+    });
+
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'meter_power.imported',
+      1000.2,
+    );
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'meter_power.exported',
+      50.2,
+    );
+  });
+
+  test('a reading with null total consumption does not throw and still sets power', async () => {
+    const device = new PulseDevice() as FakeDevice & {
+      onInit(): Promise<void>;
+      subscribeCallback(result: unknown): Promise<void>;
+    };
+    await device.onInit();
+
+    await expect(
+      device.subscribeCallback({
+        data: {
+          liveMeasurement: {
+            power: 100,
+            accumulatedConsumption: null,
+            lastMeterConsumption: 7,
+          },
+        },
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'measure_power',
+      100,
+    );
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'meter_power.imported',
+      7,
+    );
+    expect(device.setCapabilityValue).not.toHaveBeenCalledWith(
+      'meter_power',
+      expect.anything(),
     );
   });
 });
