@@ -86,7 +86,7 @@ describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
     await device.onInit();
 
     expect(device.setUnavailable).toHaveBeenCalledWith(
-      'Real time consumption is not enabled for this home. Turn it on and restart the Tibber app on Homey. The device stops checking after 30 days.',
+      'Real time consumption is not enabled for this home.',
     );
     expect(mockSubscribeToLive).not.toHaveBeenCalled();
     const callsAfterInit = mockGetHomeFeatures.mock.calls.length;

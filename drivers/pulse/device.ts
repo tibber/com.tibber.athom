@@ -174,7 +174,7 @@ class PulseDevice extends Device {
           } does not have real time consumption enabled`,
         );
         await this.setUnavailable(
-          'Real time consumption is not enabled for this home. Turn it on and restart the Tibber app on Homey. The device stops checking after 30 days.',
+          'Real time consumption is not enabled for this home.',
         );
         return;
       }

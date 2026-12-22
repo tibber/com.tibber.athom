@@ -292,7 +292,7 @@ describe('WattyDevice availability', () => {
     await device.onInit();
 
     expect(device.setUnavailable).toHaveBeenCalledWith(
-      'Real time consumption is not enabled for this home. Turn it on and restart the Tibber app on Homey. The device stops checking after 30 days.',
+      'Real time consumption is not enabled for this home.',
     );
   });
 
