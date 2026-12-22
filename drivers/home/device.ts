@@ -22,6 +22,11 @@ import {
 } from '../../lib/constants';
 import { InsightLoggerError } from '../../lib/errors';
 import {
+  LIVE_CHECK_GIVE_UP_MS,
+  nextLiveCheckDelayMs,
+  spreadLiveCheckDelayMs,
+} from '../../lib/live-check-backoff';
+import {
   averagePrice,
   lowestPricesWithinTimeFrame,
   priceExtremes,
@@ -68,6 +73,9 @@ export class HomeDevice extends Device {
   #hasDeprecatedTotalPriceCapability = false;
   #hasDeprecatedPriceLevelCapability = false;
   #hasDeprecatedMeasurePriceLevelCapability = false;
+  #deleted = false;
+  #failingSince: moment.Moment | null = null;
+  #checksScheduled = 0;
 
   async onInit() {
     // `price_total` was deprecated in favor of `measure_price_total` (so it could be used as a device indicator)
@@ -288,6 +296,7 @@ export class HomeDevice extends Device {
 
   onDeleted() {
     this.log('Device deleted:', this.#deviceLabel);
+    this.#deleted = true;
 
     this.homey.settings.set(
       `${this.#insightId}_lastLoggedDailyConsumption`,
@@ -302,6 +311,8 @@ export class HomeDevice extends Device {
   }
 
   async #updateData() {
+    if (this.#deleted) return;
+
     try {
       this.log(`Begin update`);
 
@@ -322,6 +333,18 @@ export class HomeDevice extends Device {
       if (this.#isConsumptionReportEnabled()) {
         this.log(`Consumption report enabled. Begin update`);
         await this.#generateConsumptionReport(now);
+      }
+
+      // The update worked only if it got this far: with prices cached, the
+      // consumption fetch above is the one call that can still be refused.
+      // An earlier update may have marked the device unavailable (home not
+      // found or token refused), and Homey keeps that across restarts
+      this.#failingSince = null;
+      this.#checksScheduled = 0;
+      if (!this.getAvailable()) {
+        await this.setAvailable().catch((e: unknown) =>
+          this.log('Error marking device available', e),
+        );
       }
 
       const nextUpdateTime = moment()
@@ -353,6 +376,7 @@ export class HomeDevice extends Device {
           await this.setUnavailable(
             'Tibber home with specified id not found. Please re-add device.',
           );
+          this.#backOff('Home not found');
           return;
         }
         if (errorCode === ERROR_CODE_UNAUTHENTICATED) {
@@ -360,6 +384,7 @@ export class HomeDevice extends Device {
           await this.setUnavailable(
             'Invalid access token. Please re-add device.',
           );
+          this.#backOff('Access token refused');
           return;
         }
       }
@@ -368,6 +393,35 @@ export class HomeDevice extends Device {
       const delay = randomBetweenRange(0, 5 * 60);
       this.#scheduleUpdate(delay);
     }
+  }
+
+  // Home not found and a refused token share one schedule: update again after
+  // 1, 2, 4, 8 and 16 hours, then every 24 hours, and stop 30 days after the
+  // first failure. Each wait gets up to 10% added at random, so devices do not
+  // all update at once. An update that works clears it.
+  #backOff(cause: string) {
+    if (this.#deleted) return;
+
+    if (this.#failingSince === null) {
+      this.#failingSince = moment();
+      this.#checksScheduled = 0;
+    }
+
+    if (moment().diff(this.#failingSince) >= LIVE_CHECK_GIVE_UP_MS) {
+      this.log(`${cause}. Failing for 30 days. Stopping updates.`);
+      return;
+    }
+
+    const delayMs = spreadLiveCheckDelayMs(
+      nextLiveCheckDelayMs(this.#checksScheduled),
+    );
+    this.#checksScheduled += 1;
+    this.log(
+      `${cause}. Will update again in ${(delayMs / (60 * 60 * 1000)).toFixed(
+        2,
+      )} hours.`,
+    );
+    this.#scheduleUpdate(delayMs / 1000);
   }
 
   async #handlePrice(now: moment.Moment) {

@@ -63,12 +63,18 @@ function homeResponse(realTimeConsumptionEnabled: boolean | null) {
 }
 
 describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
+  // Math.random spreads each wait, so these specs fix it at 0, which adds
+  // nothing
+  let randomSpy: jest.SpyInstance;
+
   beforeEach(() => {
     jest.useFakeTimers();
+    randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0);
     mockSubscribeToLive.mockReturnValue(fakeSubscription());
   });
 
   afterEach(() => {
+    randomSpy.mockRestore();
     jest.clearAllMocks();
     jest.useRealTimers();
   });
@@ -93,21 +99,27 @@ describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
     );
   });
 
-  test('stops retrying after 24 hours of persistent false', async () => {
-    mockGetHomeFeatures.mockResolvedValue(homeResponse(false));
+  test('checks after 1, 2, 4, 8 and 16 hours, then daily, and stops 30 days after the first failure', async () => {
+    const HOUR = 60 * 60 * 1000;
+    const start = Date.now();
+    const checkedAtHours: number[] = [];
+    mockGetHomeFeatures.mockImplementation(async () => {
+      checkedAtHours.push(Math.round((Date.now() - start) / HOUR));
+      return homeResponse(false);
+    });
 
     const device = new PulseDevice();
     await device.onInit();
 
-    // Advance past 24h so the diff check triggers the cancel
-    jest.setSystemTime(Date.now() + 25 * 60 * 60 * 1000);
-    await jest.advanceTimersByTimeAsync(60 * 60 * 1000 + 100);
+    await jest.advanceTimersByTimeAsync(40 * 24 * HOUR);
 
-    const callsAt24h = mockGetHomeFeatures.mock.calls.length;
-
-    // No further retries
-    await jest.advanceTimersByTimeAsync(5 * 60 * 60 * 1000);
-    expect(mockGetHomeFeatures.mock.calls.length).toBe(callsAt24h);
+    // The first check fails at 0 hours. The check that finds 30 days or more
+    // gone since then is the last one: 5 checks with growing waits, then 29
+    // daily ones, 34 after the first.
+    expect(checkedAtHours).toHaveLength(35);
+    expect(checkedAtHours.slice(0, 8)).toEqual([0, 1, 3, 7, 15, 31, 55, 79]);
+    expect(checkedAtHours[34]).toBe(31 + 29 * 24);
+    expect(mockSubscribeToLive).not.toHaveBeenCalled();
   });
 
   test('reconnects and restores normal debounce interval when flag recovers', async () => {
@@ -131,6 +143,129 @@ describe('PulseDevice realTimeConsumptionEnabled=false handling', () => {
     await jest.advanceTimersByTimeAsync(15 * 60 * 1000);
     expect(mockGetHomeFeatures.mock.calls.length).toBeGreaterThan(
       callsAfterRecovery,
+    );
+  });
+});
+
+describe('PulseDevice cost', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    mockSubscribeToLive.mockReturnValue(fakeSubscription());
+    mockGetHomeFeatures.mockResolvedValue(homeResponse(true));
+  });
+
+  afterEach(() => {
+    jest.clearAllMocks();
+    jest.useRealTimers();
+  });
+
+  test('a reading without cost sets no cost', async () => {
+    const device = new PulseDevice() as FakeDevice & {
+      onInit(): Promise<void>;
+      subscribeCallback(result: unknown): Promise<void>;
+    };
+    await device.onInit();
+
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 100, accumulatedConsumption: 1.5 } },
+    });
+
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'measure_power',
+      100,
+    );
+    expect(device.setCapabilityValue).not.toHaveBeenCalledWith(
+      'accumulatedCost',
+      expect.anything(),
+    );
+  });
+
+  test('a reading with cost sets it', async () => {
+    const device = new PulseDevice() as FakeDevice & {
+      onInit(): Promise<void>;
+      subscribeCallback(result: unknown): Promise<void>;
+    };
+    await device.onInit();
+
+    await device.subscribeCallback({
+      data: { liveMeasurement: { power: 100, accumulatedCost: 12.345 } },
+    });
+
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'accumulatedCost',
+      12.35,
+    );
+  });
+
+  test('imported and exported meter values update when the cost is unchanged', async () => {
+    const device = new PulseDevice() as FakeDevice & {
+      onInit(): Promise<void>;
+      subscribeCallback(result: unknown): Promise<void>;
+    };
+    await device.onInit();
+
+    await device.subscribeCallback({
+      data: {
+        liveMeasurement: {
+          power: 100,
+          accumulatedCost: 12.345,
+          lastMeterConsumption: 1000.1,
+          lastMeterProduction: 50.1,
+        },
+      },
+    });
+    await jest.advanceTimersByTimeAsync(31 * 1000);
+    await device.subscribeCallback({
+      data: {
+        liveMeasurement: {
+          power: 100,
+          accumulatedCost: 12.345,
+          lastMeterConsumption: 1000.2,
+          lastMeterProduction: 50.2,
+        },
+      },
+    });
+
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'meter_power.imported',
+      1000.2,
+    );
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'meter_power.exported',
+      50.2,
+    );
+  });
+
+  test('a reading with null total consumption does not throw and still sets power', async () => {
+    const device = new PulseDevice() as FakeDevice & {
+      onInit(): Promise<void>;
+      subscribeCallback(result: unknown): Promise<void>;
+    };
+    await device.onInit();
+
+    await expect(
+      device.subscribeCallback({
+        data: {
+          liveMeasurement: {
+            power: 100,
+            accumulatedConsumption: null,
+            lastMeterConsumption: 7,
+          },
+        },
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'measure_power',
+      100,
+    );
+    expect(device.setCapabilityValue).toHaveBeenCalledWith(
+      'meter_power.imported',
+      7,
+    );
+    expect(device.setCapabilityValue).not.toHaveBeenCalledWith(
+      'meter_power',
+      expect.anything(),
     );
   });
 });

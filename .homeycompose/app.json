@@ -1,6 +1,6 @@
 {
   "id": "com.tibber",
-  "version": "1.10.5",
+  "version": "1.10.6",
   "compatibility": ">=8.1.0",
   "platforms": [
     "local",

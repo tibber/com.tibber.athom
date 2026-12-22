@@ -1,21 +1,25 @@
 import { Device, FlowCardTriggerDevice } from 'homey';
 import moment from 'moment-timezone';
-import http from 'http.min';
 import { Subscription } from 'zen-observable-ts';
 import _ from 'lodash';
 import { LiveMeasurement, TibberApi } from '../../lib/tibber-api';
-import { NordPoolPriceResult } from '../../lib/types';
-import { startTransaction, noticeError } from '../../lib/newrelic-transaction';
+import { noticeError } from '../../lib/newrelic-transaction';
 import { randomBetweenRange } from '../../lib/helpers';
+import {
+  LIVE_CHECK_GIVE_UP_MS,
+  isHomeAccessError,
+  nextLiveCheckDelayMs,
+  spreadLiveCheckDelayMs,
+} from '../../lib/live-check-backoff';
+
+// How long a production value is used for a reading with a power of 0
+const PRODUCTION_MEMORY_MS = 60 * 1000;
 
 class PulseDevice extends Device {
   #api!: TibberApi;
   #deviceId!: string;
   #throttle!: number;
-  #currency?: string;
-  #cachedNordPoolPrice: { hour: number; price: number } | null = null;
-  #area?: string;
-  #prevPowerProduction?: number;
+  #lastProduction?: { watts: number; seenAt: moment.Moment };
   #prevUpdate?: moment.Moment;
   #prevPower?: number;
   #prevCurrentL1?: number;
@@ -26,7 +30,9 @@ class PulseDevice extends Device {
   #wsSubscription!: Subscription;
   #resubscribeDebounce!: _.DebouncedFunc<() => void>;
   #resubscribeMaxWaitMilliseconds!: number;
-  #realtimeDisabledSince: moment.Moment | null = null;
+  #failingSince: moment.Moment | null = null;
+  #checksScheduled = 0;
+  #destroyed = false;
   #powerChangedTrigger!: FlowCardTriggerDevice;
   #consumptionChangedTrigger!: FlowCardTriggerDevice;
   #costChangedTrigger!: FlowCardTriggerDevice;
@@ -94,16 +100,6 @@ class PulseDevice extends Device {
       this.log('Updated throttle value: ', newSettings.pulse_throttle);
       this.#throttle = Number(newSettings.pulse_throttle) || 30;
     }
-    if (changedKeys.includes('pulse_currency')) {
-      this.log('Updated currency value: ', newSettings.pulse_currency);
-      this.#currency = newSettings.pulse_currency;
-      this.#cachedNordPoolPrice = null;
-    }
-    if (changedKeys.includes('pulse_area')) {
-      this.log('Updated area value: ', newSettings.pulse_area);
-      this.#area = newSettings.pulse_area;
-      this.#cachedNordPoolPrice = null;
-    }
   }
 
   #resetResubscribeDebounce(waitMs: number) {
@@ -114,7 +110,41 @@ class PulseDevice extends Device {
     );
   }
 
+  // Real time consumption off, home not found and a refused token share one
+  // schedule: check again after 1, 2, 4, 8 and 16 hours, then every 24 hours,
+  // and stop 30 days after the first failure. Each wait gets up to 10% added
+  // at random, so devices do not all check at once. A check that works clears
+  // it.
+  #backOff(cause: string) {
+    if (this.#destroyed) return;
+
+    if (this.#failingSince === null) {
+      this.#failingSince = moment();
+      this.#checksScheduled = 0;
+    }
+
+    const failingMs = moment().diff(this.#failingSince);
+    if (failingMs >= LIVE_CHECK_GIVE_UP_MS) {
+      this.log(`${cause}. Failing for 30 days. Stopping checks.`);
+      this.#resubscribeDebounce.cancel();
+      return;
+    }
+
+    const delayMs = spreadLiveCheckDelayMs(
+      nextLiveCheckDelayMs(this.#checksScheduled),
+    );
+    this.#checksScheduled += 1;
+    this.log(
+      `${cause}. Will check again in ${(delayMs / (60 * 60 * 1000)).toFixed(
+        2,
+      )} hours.`,
+    );
+    this.#resetResubscribeDebounce(delayMs);
+    this.#resubscribeDebounce();
+  }
+
   async #subscribeToLive() {
+    if (this.#destroyed) return;
     this.#resubscribeDebounce();
 
     if (typeof this.#wsSubscription?.unsubscribe === 'function') {
@@ -133,47 +163,47 @@ class PulseDevice extends Device {
     let websocketSubscriptionUrl;
     try {
       const { viewer } = await this.#api.getHomeFeatures(this);
+      // The device may have been deleted while the request was in flight
+      if (this.#destroyed) return;
       websocketSubscriptionUrl = viewer.websocketSubscriptionUrl;
 
       if (viewer?.home?.features?.realTimeConsumptionEnabled === false) {
-        if (this.#realtimeDisabledSince === null) {
-          this.#realtimeDisabledSince = moment();
-          this.log(
-            `Home with id ${
-              this.#deviceId
-            } does not have real time consumption enabled. Will retry for 24 hours before giving up.`,
-          );
-          this.#resetResubscribeDebounce(60 * 60 * 1000);
-        }
-
-        const disabledHours = moment().diff(
-          this.#realtimeDisabledSince,
-          'hours',
+        this.#backOff(
+          `Home with id ${
+            this.#deviceId
+          } does not have real time consumption enabled`,
         );
         await this.setUnavailable(
           'Real time consumption is not enabled for this home.',
         );
-
-        if (disabledHours >= 24) {
-          this.log(
-            `Real time consumption has been disabled for ${disabledHours} hours. Stopping retries.`,
-          );
-          this.#resubscribeDebounce.cancel();
-        } else {
-          this.#resubscribeDebounce();
-        }
         return;
       }
 
-      if (this.#realtimeDisabledSince !== null) {
-        this.#realtimeDisabledSince = null;
+      if (this.#failingSince !== null) {
+        this.#failingSince = null;
+        this.#checksScheduled = 0;
         this.#resetResubscribeDebounce(this.#resubscribeMaxWaitMilliseconds);
         this.#resubscribeDebounce();
       }
+
+      // An earlier check may have marked the device unavailable: real time
+      // consumption was off, the home was not found or the token was invalid
+      // (the last two are set in getHomeFeatures). Nothing else marks it
+      // available again.
+      await this.setAvailable().catch((e: unknown) =>
+        this.log('Error marking device available', e),
+      );
     } catch (e) {
       this.log('Error fetching home features', e);
+      // getHomeFeatures has marked the device unavailable for these two
+      if (isHomeAccessError(e))
+        this.#backOff('Home not found or access token refused');
+
       return;
     }
+
+    // The device may have been deleted while it was being marked available
+    if (this.#destroyed) return;
 
     this.log('Subscribing to live data for homeId', this.#deviceId);
 
@@ -218,7 +248,11 @@ class PulseDevice extends Device {
 
     const power = result.data?.liveMeasurement?.power;
     const powerProduction = result.data?.liveMeasurement?.powerProduction;
-    if (powerProduction) this.#prevPowerProduction = powerProduction;
+    // Production can be reported less often than power. Keep the last value
+    // reported, 0 included, even from a reading the throttle drops, so that a
+    // power of 0 is not shown as 0 while the home is producing.
+    if (powerProduction !== null && powerProduction !== undefined)
+      this.#lastProduction = { watts: powerProduction, seenAt: moment() };
 
     if (
       this.#prevUpdate &&
@@ -228,20 +262,32 @@ class PulseDevice extends Device {
 
     this.#prevUpdate = moment();
 
-    const measurePower =
-      power || -powerProduction! || -this.#prevPowerProduction!;
-    this.log(`Set 'measure_power' capability to`, measurePower);
-    this.setCapabilityValue('measure_power', measurePower)
-      .catch(console.error)
-      .finally(() => {
-        if (measurePower !== this.#prevPower) {
-          this.#prevPower = measurePower;
-          this.log(`Trigger power changed`, measurePower);
-          this.#powerChangedTrigger
-            .trigger(this, { power: measurePower })
-            .catch(console.error);
-        }
-      });
+    // A reading with no power value updates nothing. A power of 0 is minus the
+    // last production value if it was seen within the last 60 seconds, else 0.
+    const production =
+      this.#lastProduction &&
+      moment().diff(this.#lastProduction.seenAt) <= PRODUCTION_MEMORY_MS
+        ? this.#lastProduction.watts
+        : 0;
+    const measurePower = Number.isFinite(power)
+      ? power || (production ? -production : 0)
+      : undefined;
+    if (measurePower !== undefined) {
+      this.log(`Set 'measure_power' capability to`, measurePower);
+      this.setCapabilityValue('measure_power', measurePower)
+        .catch(console.error)
+        .finally(() => {
+          if (measurePower !== this.#prevPower) {
+            this.#prevPower = measurePower;
+            this.log(`Trigger power changed`, measurePower);
+            this.#powerChangedTrigger
+              .trigger(this, { power: measurePower })
+              .catch(console.error);
+          }
+        });
+    } else {
+      this.log(`Skip 'measure_power': no power value in the reading`);
+    }
 
     const currentL1 = result.data?.liveMeasurement?.currentL1;
     const currentL2 = result.data?.liveMeasurement?.currentL2;
@@ -297,7 +343,7 @@ class PulseDevice extends Device {
     }
 
     const consumption = result.data?.liveMeasurement?.accumulatedConsumption;
-    if (consumption !== undefined) {
+    if (consumption !== undefined && consumption !== null) {
       const fixedConsumption = Number(consumption.toFixed(2));
       if (fixedConsumption !== this.#prevConsumption) {
         if (fixedConsumption < this.#prevConsumption!) {
@@ -321,79 +367,19 @@ class PulseDevice extends Device {
       }
     }
 
-    let cost = result.data?.liveMeasurement?.accumulatedCost;
-    if (cost === undefined || cost === null) {
-      try {
-        const now = moment();
-        if (
-          this.#cachedNordPoolPrice === null ||
-          this.#cachedNordPoolPrice.hour !== now.hour()
-        ) {
-          const area = this.#area || 'Oslo';
-          const currency = this.#currency || 'NOK';
-          this.log(
-            `Using Nord Pool prices. Currency: ${currency} - Area: ${area}`,
-          );
-          const priceResult = await startTransaction(
-            'GetNordPoolPrices.Pulse',
-            'External',
-            () =>
-              http.json<NordPoolPriceResult>(
-                `https://www.nordpoolgroup.com/api/marketdata/page/10?currency=${currency},${currency},${currency},${currency}&endDate=${moment()
-                  .tz('Europe/Oslo')
-                  .format('DD-MM-YYYY')}`,
-              ),
-          );
-          const filteredRows = (priceResult.data.Rows ?? [])
-            .filter(
-              (row) =>
-                !row.IsExtraRow &&
-                moment.tz(row.StartTime, 'Europe/Oslo').isBefore(now) &&
-                moment.tz(row.EndTime, 'Europe/Oslo').isAfter(now),
-            )
-            .map((row) => row.Columns);
-
-          const areaCurrentPrice = filteredRows.length
-            ? filteredRows[0].find((a: { Name: string }) => a.Name === area)
-            : undefined;
-
-          if (areaCurrentPrice !== undefined) {
-            const currentPrice =
-              Number(
-                areaCurrentPrice.Value.replace(',', '.')
-                  .replace(' ', '')
-                  .trim(),
-              ) / 1000;
-
-            this.#cachedNordPoolPrice = {
-              hour: now.hour(),
-              price: currentPrice,
-            };
-            this.log(
-              `Found price for system time ${now.format()} for area ${area} ${currentPrice}`,
-            );
-          }
-        }
-
-        if (typeof this.#cachedNordPoolPrice?.price === 'number')
-          cost = this.#cachedNordPoolPrice!.price * consumption!;
-      } catch (e) {
-        console.error('Error fetching prices from Nord Pool', e);
-      }
-    }
-
+    const cost = result.data?.liveMeasurement?.accumulatedCost;
     if (cost !== undefined && cost !== null) {
       const fixedCost = Number(cost.toFixed(2));
-      if (fixedCost === this.#prevCost) return;
-
-      this.#prevCost = fixedCost;
-      this.setCapabilityValue('accumulatedCost', fixedCost)
-        .catch(console.error)
-        .finally(() => {
-          this.#costChangedTrigger
-            .trigger(this, { cost: fixedCost })
-            .catch(console.error);
-        });
+      if (fixedCost !== this.#prevCost) {
+        this.#prevCost = fixedCost;
+        this.setCapabilityValue('accumulatedCost', fixedCost)
+          .catch(console.error)
+          .finally(() => {
+            this.#costChangedTrigger
+              .trigger(this, { cost: fixedCost })
+              .catch(console.error);
+          });
+      }
     }
 
     const lastMeterConsumption =
@@ -432,11 +418,14 @@ class PulseDevice extends Device {
   }
 
   destroy() {
+    this.#destroyed = true;
+    // Cancel even if the device never subscribed: while real time is off the
+    // debounce is what keeps checking
+    this.#resubscribeDebounce?.cancel();
     if (typeof this.#wsSubscription?.unsubscribe === 'function') {
       try {
         this.log('Unsubscribing from previous connection');
         this.#wsSubscription.unsubscribe();
-        this.#resubscribeDebounce.cancel();
       } catch (e) {
         this.log('Error unsubscribing from previous connection', e);
       }
